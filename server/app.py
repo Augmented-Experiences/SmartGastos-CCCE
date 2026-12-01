@@ -1423,12 +1423,10 @@ async def preview_document(doc_id: str, full: bool = False):
                     from agents.ocr_agent import render_pdf_page
                     page = render_pdf_page(str(file_path))
                 else:
-                    from pdf2image import convert_from_path
-                    pages = convert_from_path(
-                        str(file_path), first_page=1, last_page=1,
-                        dpi=120, size=(800, None)
-                    )
-                    page = pages[0] if pages else None
+                    from agents.pdf_pages import render_pdf_pages
+                    page = render_pdf_pages(str(file_path), [0], dpi=120).get(0)
+                    if page is not None and page.width > 800:
+                        page = page.resize((800, max(1, int(page.height * 800 / page.width))))
                 if page is not None:
                     page.save(str(thumb_path), format="JPEG", quality=90, optimize=True)
                     img_io = io.BytesIO()

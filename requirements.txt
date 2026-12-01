@@ -30,6 +30,7 @@ Pillow==13.0.0
 pytesseract==0.3.13
 # pdf2image: convierte páginas PDF a imágenes (requiere Poppler, opcional)
 pdf2image==1.17.0
+pypdfium2==5.15.2
 
 # ── OCR de fotos (sin torch). El instalador usa el mismo conjunto.
 rapidocr==3.3.1

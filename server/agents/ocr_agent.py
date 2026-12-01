@@ -323,8 +323,9 @@ def ocr_pdf_digital(pdf_path: str) -> str:
     if not _PYPDF_OK:
         return ""
     try:
-        from security import read_pdf_text, PdfRejected, sanitize_log
-        combined = read_pdf_text(pdf_path)
+        from security import PdfRejected, sanitize_log
+        from agents.pdf_pages import extract_page_texts, join_pages
+        combined = join_pages(extract_page_texts(pdf_path))
         if _word_count(combined) > MIN_WORDS:
             logger.info("pypdf: %s palabras", _word_count(combined))
             return combined
@@ -373,14 +374,31 @@ def focus_document_image(image, min_long_side: int = OCR_MIN_LONG_SIDE):
     return rgb
 
 
-def render_pdf_page(pdf_path: str, dpi: int = PDF_OCR_DPI):
-    """Primera página del PDF, ya recortada y ampliada para OCR y vista previa."""
-    from pdf2image import convert_from_path
+def render_pdf_page(pdf_path: str, dpi: int = PDF_OCR_DPI, page_index: int = 0):
+    """Una página del PDF, ya recortada y ampliada para OCR y vista previa."""
+    from agents.pdf_pages import render_pdf_pages
 
-    pages = convert_from_path(pdf_path, dpi=dpi, first_page=1, last_page=1)
-    if not pages:
+    page = render_pdf_pages(pdf_path, [page_index], dpi=dpi).get(page_index)
+    if page is None:
         return None
-    return focus_document_image(pages[0])
+    return focus_document_image(page)
+
+
+def ocr_pil_image(image, *, allow_vllm: bool = False, vision_model: Optional[str] = None) -> Dict:
+    """OCR de una imagen PIL (página de PDF ya renderizada)."""
+    from agents.pdf_pages import PDF_RENDER_DPI
+
+    focused = focus_document_image(image, min_long_side=int(11 * PDF_RENDER_DPI))
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+        focused.save(tmp.name, "PNG")
+        tmp_name = tmp.name
+    try:
+        return run_image_ocr(tmp_name, allow_vllm=allow_vllm, vision_model=vision_model)
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except Exception:
+            pass
 
 
 def ocr_region_text(file_path: str, x: float, y: float, w: float, h: float) -> str:
@@ -419,30 +437,18 @@ def ocr_region_text(file_path: str, x: float, y: float, w: float, h: float) -> s
 
 
 def ocr_pdf_scanned(pdf_path: str) -> str:
-    """Convierte PDF escaneado a imágenes grandes y aplica OCR."""
+    """Convierte cada página del PDF a imagen y aplica OCR."""
     try:
-        from pdf2image import convert_from_path
-        images = convert_from_path(pdf_path, dpi=PDF_OCR_DPI, first_page=1, last_page=3)
-        all_text = []
-        for img in images:
-            focused = focus_document_image(img)
-            with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
-                focused.save(tmp.name, 'PNG')
-                tmp_name = tmp.name
-            page = run_image_ocr(
-                tmp_name,
-                allow_vllm=False,
-            )
-            t = page.get("text") or ""
-            if t:
-                all_text.append(t)
-            try:
-                os.unlink(tmp_name)
-            except Exception:
-                pass
-        return '\n\n--- PÁGINA SIGUIENTE ---\n\n'.join(all_text)
+        from security import inspect_pdf
+        from agents.pdf_pages import MAX_OCR_PAGES, PDF_RENDER_DPI, join_pages, render_pdf_pages
+
+        count = inspect_pdf(pdf_path)
+        indexes = list(range(min(count, MAX_OCR_PAGES)))
+        images = render_pdf_pages(pdf_path, indexes, dpi=PDF_RENDER_DPI)
+        texts = [(ocr_pil_image(images[i]).get("text") or "") if i in images else "" for i in indexes]
+        return join_pages(texts)
     except Exception as e:
-        logger.debug(f"PDF escaneado OCR falló: {e}")
+        logger.warning("PDF escaneado OCR falló: %s", e)
         return ""
 
 
@@ -578,37 +584,104 @@ class OCRAgent:
         return result
 
     def _process_pdf(self, file_path: str) -> Dict:
-        """Pipeline OCR para PDFs."""
-        # Paso 1: texto digital
-        text = ocr_pdf_digital(file_path)
-        if _word_count(text) >= MIN_WORDS:
-            return {"text": text, "method": "pdf_digital"}
+        """
+        Pipeline OCR para PDFs, página por página:
+          1. texto digital (pypdf, normal o layout)
+          2. páginas sin texto útil → imagen (pypdfium2 / Poppler) → RapidOCR / Tesseract
+          3. páginas aún vacías → VLM de Ollama, si hay
+        Luego agrupa las páginas por factura.
+        """
+        from security import PdfRejected, sanitize_log
+        from agents.pdf_pages import (
+            MAX_OCR_PAGES, PDF_RENDER_DPI, PdfRenderError,
+            extract_page_texts, group_invoice_pages, join_pages, render_pdf_pages, text_score,
+        )
 
-        # Paso 2: PDF escaneado → imagen → OCR
-        text = ocr_pdf_scanned(file_path)
-        if _word_count(text) >= MIN_WORDS:
-            return {"text": text, "method": "pdf_scanned_ocr"}
+        try:
+            texts = extract_page_texts(file_path) if _PYPDF_OK else []
+        except PdfRejected as exc:
+            return {"text": "", "method": "pdf_rejected", "error": str(exc)}
+        except Exception as exc:
+            logger.warning("PDF ilegible con pypdf: %s", sanitize_log(exc))
+            texts = []
+        if not texts:
+            try:
+                import pypdfium2 as pdfium
+                doc = pdfium.PdfDocument(str(file_path))
+                texts = [""] * len(doc)
+                doc.close()
+            except Exception:
+                texts = [""]
 
-        # Paso 3: VLLM si hay modelo disponible
+        methods = ["pdf_digital" if t else "" for t in texts]
+        weak = [i for i, t in enumerate(texts) if _word_count(t) < MIN_WORDS][:MAX_OCR_PAGES]
+        render_error = ""
+        images: Dict = {}
+        if weak:
+            try:
+                images = render_pdf_pages(file_path, weak, dpi=PDF_RENDER_DPI)
+            except PdfRenderError as exc:
+                render_error = str(exc)
+                logger.warning("No se pudo convertir el PDF a imagen: %s", sanitize_log(exc))
+        for i in weak:
+            if i not in images:
+                continue
+            ocr = ocr_pil_image(images[i])
+            if text_score(ocr.get("text") or "") > text_score(texts[i]):
+                texts[i] = ocr.get("text") or ""
+                methods[i] = ocr.get("method") or "ocr"
+
         vm = self._get_vision_model_cached()
         if vm:
-            # Convertir primera página a imagen para el VLLM
-            try:
-                page = render_pdf_page(file_path)
-                if page is not None:
-                    with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as tmp:
-                        page.save(tmp.name, 'JPEG', quality=90)
-                        text = ocr_vllm_ollama(tmp.name, vm)
-                        try:
-                            os.unlink(tmp.name)
-                        except Exception:
-                            pass
-                    if _word_count(text) >= MIN_WORDS:
-                        return {"text": text, "method": f"pdf_vllm_{vm}"}
-            except Exception:
-                pass
+            for i in [i for i in weak if i in images and _word_count(texts[i]) < MIN_WORDS][:2]:
+                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                    focus_document_image(images[i]).save(tmp.name, "JPEG", quality=90)
+                    tmp_name = tmp.name
+                try:
+                    vtext = ocr_vllm_ollama(tmp_name, vm)
+                finally:
+                    try:
+                        os.unlink(tmp_name)
+                    except Exception:
+                        pass
+                if text_score(vtext) > text_score(texts[i]):
+                    texts[i] = vtext
+                    methods[i] = f"vllm_{vm}"
 
-        return {"text": text or "", "method": "pdf_partial"}
+        groups = group_invoice_pages(texts)
+        used = sorted({m for m in methods if m})
+        if not used:
+            method = "pdf_sin_texto"
+        elif used == ["pdf_digital"]:
+            method = "pdf_digital"
+        else:
+            method = "pdf_" + "+".join(m.replace("pdf_", "") for m in used)
+
+        result: Dict = {
+            "text": join_pages(texts),
+            "method": method,
+            "pages": [
+                {"pagina": i + 1, "metodo": methods[i] or "sin_texto", "palabras": _word_count(t)}
+                for i, t in enumerate(texts)
+            ],
+            "invoice_groups": groups,
+        }
+        if len(groups) > 1:
+            result["primary_text"] = join_pages(texts, groups[0]["paginas"])
+        if len(texts) > MAX_OCR_PAGES and any(i >= MAX_OCR_PAGES for i, t in enumerate(texts) if not t):
+            result["warning"] = f"Solo se aplicó OCR a las primeras {MAX_OCR_PAGES} páginas."
+        if not result["text"].strip():
+            if render_error:
+                result["error"] = (
+                    "El PDF no tiene texto digital y no se pudo convertir a imagen para OCR "
+                    f"({render_error})."
+                )
+            else:
+                result["error"] = (
+                    "El PDF no tiene texto digital y el OCR no reconoció texto en sus páginas "
+                    "(¿página en blanco, imagen muy borrosa o protegida?)."
+                )
+        return result
 
     def _process_image(self, file_path: str) -> Dict:
         """Pipeline OCR para imágenes: RapidOCR primero, VLM solo si hace falta."""

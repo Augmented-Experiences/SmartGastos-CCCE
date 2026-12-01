@@ -79,7 +79,10 @@ hiddenimports = [
     "agents",
     "agents.ocr_agent",
     "agents.ocr_quality",
+    "agents.pdf_pages",
     "agents.rapid_ocr",
+    "pypdfium2",
+    "pypdfium2_raw",
     "agents.extractor_agent",
     "agents.classifier_agent",
     "agents.auditor_agent",
@@ -95,7 +98,7 @@ binaries = []
 try:
     from PyInstaller.utils.hooks import collect_all
 
-    for _pkg in ("onnxruntime", "rapidocr", "cv2", "shapely", "pyclipper"):
+    for _pkg in ("onnxruntime", "rapidocr", "cv2", "shapely", "pyclipper", "pypdfium2", "pypdfium2_raw"):
         try:
             _d, _b, _h = collect_all(_pkg)
             datas += _d

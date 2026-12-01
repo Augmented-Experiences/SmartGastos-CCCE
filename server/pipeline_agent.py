@@ -520,43 +520,16 @@ def ocr_image(img_path: str) -> Dict:
 
 
 def ocr_pdf(pdf_path: str) -> Dict:
-    """OCR para PDFs: texto digital primero, luego imagen."""
-    # Texto digital
-    try:
-        from security import read_pdf_text, PdfRejected, sanitize_log
-        text = read_pdf_text(pdf_path)
-        words = len([w for w in text.split() if len(w) > 2])
-        if words >= 15:
-            return {"text": text, "words": words, "method": "pdf_digital"}
-    except PdfRejected as exc:
-        logger.info("PDF rechazado: %s", sanitize_log(exc))
-        return {"text": "", "words": 0, "method": "pdf_rejected", "error": str(exc)}
-    except Exception as e:
-        logger.debug("PDF digital: %s", sanitize_log(e))
-
-    # PDF escaneado → imagen → OCR
-    try:
-        from pdf2image import convert_from_path
-        images = convert_from_path(pdf_path, dpi=200, first_page=1, last_page=2)
-        all_text = []
-        for img in images:
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-                img.save(tmp.name, "PNG")
-                tmp_name = tmp.name
-            result = ocr_image(tmp_name)
-            if result["text"]:
-                all_text.append(result["text"])
-            try:
-                os.unlink(tmp_name)
-            except Exception as e:
-                logger.debug(f"Excepción controlada: {e}")
-        text = "\n".join(all_text)
-        return {"text": text, "words": len([w for w in text.split() if len(w) > 2]),
-                "method": "pdf_scanned"}
-    except Exception as e:
-        logger.debug(f"PDF OCR: {e}")
-
-    return {"text": "", "words": 0, "method": "failed"}
+    """OCR para PDFs multipágina (texto digital por página, OCR donde falte)."""
+    result = get_ocr_agent().extract_from_file(pdf_path)
+    out = {
+        "text": result.get("text") or "",
+        "words": result.get("word_count", 0),
+        "method": result.get("method") or "failed",
+    }
+    if result.get("error"):
+        out["error"] = result["error"]
+    return out
 
 
 # ── Extracción de campos por Regex ────────────────────────────────────────────
@@ -795,7 +768,160 @@ def _extract_by_regex(text: str) -> Dict:
     else:
         fields["moneda"] = "COP"
 
+    for key, value in _extract_colombia_invoice(text).items():
+        fields[key] = value
+    if fields.get("monto_total") and fields.get("monto_neto") and fields["monto_neto"] > fields["monto_total"]:
+        fields.pop("monto_neto")
+
     return fields
+
+
+# ── Factura electrónica DIAN: datos por etiqueta ─────────────────────────────
+
+_MONEY_RE = re.compile(r"(?<![\d.,])(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d{1,9}[.,]\d{1,2})(?!\d)")
+_NIT_VALUE = r"(\d{3}[ .]?\d{3}[ .]?\d{3})(?:\s*-\s*(\d))?(?!\d)"
+_NIT_NOT_ISSUER = re.compile(
+    r"(?i)cliente|adquiri|comprador|software|tecnol[oó]gico|generado\s+por|fabricante|se[ñn]or(?:es)?\b"
+)
+_COMPANY_RE = re.compile(
+    r"([A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ0-9&.' -]{2,60}?(?:S\.A\.S\.?|SAS|S\.A\.|LTDA\.?|E\.U\.))(?![A-Za-z])"
+)
+
+
+def _parse_money(raw: str) -> Optional[float]:
+    s = (raw or "").strip()
+    if "." in s and "," in s:
+        dec = "," if s.rfind(",") > s.rfind(".") else "."
+        s = s.replace("." if dec == "," else ",", "").replace(dec, ".")
+    elif re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", s):
+        s = re.sub(r"[.,]", "", s)
+    else:
+        s = s.replace(",", ".")
+    try:
+        value = float(s)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _amounts(segment: str) -> List[float]:
+    values = (_parse_money(m.group(1)) for m in _MONEY_RE.finditer(segment or ""))
+    return [v for v in values if v is not None]
+
+
+def _labeled_amount(text, labels, *, before=0, after=120, pick=max, stop=None, reverse=False):
+    """Monto junto a una etiqueta: misma línea, luego hacia adelante, luego hacia atrás."""
+    for label in labels:
+        matches = list(re.finditer(label, text))
+        if reverse:
+            matches.reverse()
+        for m in matches:
+            forward = text[m.end():m.end() + after]
+            backward = text[max(0, m.start() - before):m.start()]
+            if stop:
+                cut = re.search(stop, forward)
+                if cut:
+                    forward = forward[:cut.start()]
+                cuts = list(re.finditer(stop, backward))
+                if cuts:
+                    backward = backward[cuts[-1].end():]
+            for segment in (forward.split("\n", 1)[0], forward, backward):
+                values = [v for v in _amounts(segment) if v > 0]
+                if values:
+                    return pick(values)
+    return None
+
+
+def _is_dian_invoice(text: str) -> bool:
+    return bool(re.search(r"(?i)\bcufe\b|\bdian\b|factura\s+electr[oó]nica", text or ""))
+
+
+def _extract_colombia_invoice(text: str) -> Dict:
+    """Emisor, folio y totales de facturas DIAN (también multipágina y OCR desordenado)."""
+    from agents.pdf_pages import _INVOICE_RES
+
+    out: Dict = {}
+    if not text:
+        return out
+
+    nit = re.search(r"(?i)nit\s+del\s+emisor\s*[:.]?\s*" + _NIT_VALUE, text)
+    if not nit:
+        for cand in re.finditer(r"(?i)\bnit\b[^\d\n]{0,15}" + _NIT_VALUE, text):
+            if not _NIT_NOT_ISSUER.search(text[max(0, cand.start() - 150):cand.start()]):
+                nit = cand
+                break
+    if nit:
+        digits = re.sub(r"\D", "", nit.group(1))
+        out["rut_proveedor"] = f"{digits}-{nit.group(2)}" if nit.group(2) else digits
+
+    razon = re.search(r"(?i)raz[oó6]n\s+social\s*[:.]?\s*([^\n|]{3,80})", text)
+    if razon and razon.group(1).strip():
+        out["proveedor"] = razon.group(1).strip(" :.-")
+    elif nit:
+        companies = list(_COMPANY_RE.finditer(text[max(0, nit.start() - 200):nit.start()]))
+        if companies:
+            out["proveedor"] = companies[-1].group(1).strip()
+
+    flat = re.sub(r"\s+", " ", text)
+    for rx in _INVOICE_RES:
+        m = rx.search(flat)
+        if m:
+            out["folio"] = m.group("num").strip()
+            break
+
+    total = _labeled_amount(
+        text,
+        [
+            r"(?i)total\s+a\s+pagar",
+            r"(?i)total\s+factura(?!\w)",
+            r"(?i)valor\s+total",
+            r"(?i)total\s+neto\s+factura",
+            r"(?i)\btotal\b(?!\s+(?:bruto|impuesto|items?|unidades|descuento))",
+        ],
+        before=120,
+        after=120,
+        stop=r"(?i)\b(?:efectivo|cambio|vuelto|recibido|pag[oó]\s+con|subtotal|impuesto|inc|iva)\b",
+    )
+    if total:
+        out["monto_total"] = total
+
+    neto = _labeled_amount(
+        text,
+        [
+            r"(?i)total\s+bruto(?:\s+factura)?",
+            r"(?i)\bsubtotal\b",
+            r"(?i)base\s+(?:imponible|gravable)",
+            r"(?i)monto\s+neto",
+            r"(?i)valor\s+antes\s+de\s+iva",
+        ],
+        after=100,
+        stop=r"(?i)\b(?:iva|total|descuento)\b",
+    )
+    if neto:
+        out["monto_neto"] = neto
+
+    iva = _labeled_amount(
+        text,
+        [r"(?i)(?<!base )\b(?:valor\s+iva|total\s+iva|iva)\b(?!\s*r[eé]gimen)(?!\s*\(?\s*0\s*%)"],
+        after=60,
+        pick=lambda values: values[0],
+        stop=r"(?i)\btotal\b",
+        reverse=True,
+    )
+    if iva:
+        out["iva"] = iva
+    elif re.search(r"(?i)\biva\s*\(?\s*0\s*%", text):
+        out["iva"] = 0.0
+
+    if not total and neto:
+        out["monto_total"] = round(neto + (iva or 0), 2)
+
+    moneda = re.search(r"(?i)moneda\s*[:.]?\s*(COP|USD|EUR|CLP|PEN|MXN|ARS)\b", text)
+    if moneda:
+        out["moneda"] = moneda.group(1).upper()
+    elif re.search(r"\bCOP\b", text):
+        out["moneda"] = "COP"
+    return out
 
 
 # ── Prompts para cada agente ──────────────────────────────────────────────────
@@ -1236,6 +1362,27 @@ class DocumentPipelineAgent:
                 sanitize_log(original_filename),
             )
 
+            groups = raw_ocr.get("invoice_groups") or []
+            pages_info = raw_ocr.get("pages") or []
+            notes = []
+            if len(pages_info) > 1:
+                if len(groups) > 1:
+                    resumen = "; ".join(
+                        f"{', '.join(g['facturas']) or 'sin número'} (pág. {g['paginas'][0]}–{g['paginas'][-1]})"
+                        for g in groups
+                    )
+                    notes.append(
+                        f"El PDF trae {len(groups)} facturas distintas: {resumen}. "
+                        f"Se procesó la primera; sube las demás como archivos separados."
+                    )
+                    ocr_result["text"] = raw_ocr.get("primary_text") or ocr_result["text"]
+                    ocr_result["words"] = len([w for w in ocr_result["text"].split() if len(w) > 2])
+                else:
+                    notes.append(f"{len(pages_info)} páginas de la misma factura.")
+            if raw_ocr.get("warning"):
+                notes.append(raw_ocr["warning"])
+            ocr_result["notes"] = notes
+
             ctx["ocr_text"] = ocr_result["text"]
             ctx["combined_text"] = ocr_result["text"]
             if _desktop_sidecar() and not ctx["combined_text"]:
@@ -1251,13 +1398,26 @@ class DocumentPipelineAgent:
                 "debug_raw_response": ocr_result["text"][:3000] if ocr_result["text"] else "(sin texto extraído)"
             }
 
-            yield self._emit("ocr", "done", {
-                "title": "Agente OCR completado",
-                "message": f"Extraídas {ocr_result['words']} palabras via {ocr_result['method']}",
-                "words": ocr_result["words"],
-                "method": ocr_result["method"],
-                "preview": ocr_result["text"][:400] if ocr_result["text"] else ""
-            })
+            if not ocr_result["text"].strip():
+                yield self._emit("ocr", "error", {
+                    "title": "OCR sin texto",
+                    "message": raw_ocr.get("error") or "No se reconoció texto en el documento.",
+                    "words": 0,
+                    "method": ocr_result["method"],
+                })
+            else:
+                message = f"Extraídas {ocr_result['words']} palabras via {ocr_result['method']}"
+                if notes:
+                    message += " · " + " ".join(notes)
+                yield self._emit("ocr", "done", {
+                    "title": "Agente OCR completado",
+                    "message": message,
+                    "words": ocr_result["words"],
+                    "method": ocr_result["method"],
+                    "pages": pages_info,
+                    "invoice_groups": groups,
+                    "preview": ocr_result["text"][:400] if ocr_result["text"] else ""
+                })
         except Exception as e:
             logger.error(f"OCR error: {e}")
             ctx["ocr_text"] = ""
@@ -1489,6 +1649,19 @@ class DocumentPipelineAgent:
                                 ctx["fields"][k] = vision_thinking_fields[k]
                                 logger.debug(f"Campo {k}={vision_thinking_fields[k]} recuperado del thinking del agente visual")
 
+            # Factura DIAN: los datos rotulados (NIT del emisor, Total factura, …) ganan al LLM,
+            # que tiende a tomar el NIT del cliente o la columna en USD.
+            if _is_dian_invoice(ctx["combined_text"]):
+                for k, v in _extract_colombia_invoice(ctx["combined_text"]).items():
+                    ctx["fields"][k] = v
+                total = ctx["fields"].get("monto_total")
+                neto = ctx["fields"].get("monto_neto")
+                try:
+                    if total and neto and float(neto) > float(total):
+                        ctx["fields"].pop("monto_neto")
+                except (TypeError, ValueError):
+                    pass
+
             # Limpiar nulls y strings vacíos
             ctx["fields"] = {
                 k: v for k, v in ctx["fields"].items()
@@ -1602,7 +1775,10 @@ class DocumentPipelineAgent:
 
                 # 1. LLM con contexto completo (solo si la memoria no resolvió)
                 classifier_model_to_use = cfg_classifier["modelo"] or llama_model or text_model
-                if classifier_model_to_use and not classification["categoria_sugerida"]:
+                has_content = bool(ctx["combined_text"].strip() or ctx["fields"])
+                if not has_content and not classification["categoria_sugerida"]:
+                    classification["razon"] = "Sin texto ni campos: no hay base para clasificar."
+                if classifier_model_to_use and has_content and not classification["categoria_sugerida"]:
                     cat_names = "\n".join(
                         f"- {c['nombre']}" + (f" ({c['descripcion']})" if c['descripcion'] != c['nombre'] else "")
                         for c in cat_list
@@ -1765,7 +1941,17 @@ class DocumentPipelineAgent:
                 try:
                     total_calc = float(monto_neto) + float(iva)
                     total_doc = float(monto_total)
-                    if abs(total_calc - total_doc) > total_doc * 0.05:  # >5% diferencia
+                    diff = total_doc - total_calc
+                    other_taxes = re.search(
+                        r"(?i)\bINC\b|impuesto\s+al\s+consumo|impoconsumo|\bICUI\b|otros\s+impuestos",
+                        ctx["combined_text"] or "",
+                    )
+                    if other_taxes and 0 < diff <= total_doc * 0.3:
+                        excepciones.append({
+                            "tipo": "OTROS_IMPUESTOS",
+                            "mensaje": f"Diferencia de {diff:,.2f} atribuida a INC / otros impuestos del documento",
+                        })
+                    elif abs(total_calc - total_doc) > total_doc * 0.05:  # >5% diferencia
                         excepciones.append({
                             "tipo": "INCOHERENCIA_MONTOS",
                             "mensaje": f"Neto ({monto_neto}) + IVA ({iva}) ≠ Total ({monto_total})"
@@ -1791,7 +1977,8 @@ class DocumentPipelineAgent:
                 )
                 if resolved_auditor:
                     auditor_model_to_use = resolved_auditor
-            if auditor_model_to_use and not dup:  # No auditar duplicados con LLM
+            has_content = bool(ctx["combined_text"].strip() or ctx["fields"])
+            if auditor_model_to_use and not dup and has_content:  # No auditar duplicados ni documentos vacíos con LLM
                 try:
                     if cfg_auditor["prompt"]:
                         audit_prompt = cfg_auditor["prompt"]
