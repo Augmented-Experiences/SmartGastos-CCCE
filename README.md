@@ -149,7 +149,7 @@ El kit **SmartSuite** está en `desktop/` (Tauri + splash + sidecar PyInstaller)
 
 - Dependencias del sidecar: `requirements-desktop.txt` (sin `easyocr` ni `torch`).
 - Build local: ver `desktop/README.md` y `desktop/WINDOWS-BUILD.md`.
-- CI opcional: workflow `.github/workflows/desktop-build.yml` (tags `v*` o manual).
+- Descargas: cada tag `v*` publica en [GitHub Releases](https://github.com/Augmented-Experiences/SmartGastos-CCCE/releases) el `.msi`, el `.exe` de Windows y los `.dmg` de Mac (Apple Silicon e Intel). También se puede lanzar a mano el workflow **Publicar instaladores**.
 
 ---
 

@@ -1,31 +1,74 @@
-name: Instalador macOS
+name: Publicar instaladores
 
+# Compila Windows (.msi y .exe) y macOS (.dmg Apple Silicon e Intel)
+# y, al crear un tag v*, los adjunta a GitHub Releases.
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publicar los instaladores en GitHub Releases
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  dmg:
-    name: DMG (${{ matrix.label }})
+  build:
+    name: ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
+          - os: windows-latest
+            label: windows-x64
+            kind: windows
           - os: macos-15
-            label: apple-silicon
+            label: macos-apple-silicon
+            kind: macos
           - os: macos-15-intel
-            label: intel
+            label: macos-intel
+            kind: macos
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
+
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
 
-      - name: Empaquetar sidecar e instalador
+      - name: Preparar entorno de Python
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv venv
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            echo "Venv listo"
+          else
+            ./venv/bin/python -m pip install --upgrade pip
+          fi
+
+      - name: Compilar instalador (Windows)
+        if: matrix.kind == 'windows'
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File desktop/scripts/build-backend.ps1 -Installer
+
+      - name: Compilar instalador (macOS)
+        if: matrix.kind == 'macos'
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -41,9 +84,79 @@ jobs:
           fi
           bash desktop/scripts/build-backend.sh --installer
 
+      - name: Preparar archivos del release
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python -c "import json; print(json.load(open('desktop/smartsuite.config.json', encoding='utf-8'))['version'])")"
+          mkdir -p release-assets
+          if [ "${{ matrix.kind }}" = "windows" ]; then
+            MSI="$(find desktop/src-tauri/target -type f -name '*.msi' | head -n 1)"
+            EXE="$(find desktop/src-tauri/target -type f -name '*-setup.exe' | head -n 1)"
+            test -n "$MSI" && test -n "$EXE"
+            cp "$MSI" "release-assets/SmartGastos-${VERSION}-windows-x64.msi"
+            cp "$EXE" "release-assets/SmartGastos-${VERSION}-windows-x64-setup.exe"
+          else
+            DMG="$(find desktop/src-tauri/target -type f -name '*.dmg' | head -n 1)"
+            test -n "$DMG"
+            cp "$DMG" "release-assets/SmartGastos-${VERSION}-${{ matrix.label }}.dmg"
+          fi
+          ls -lh release-assets
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: SmartGastos-macos-${{ matrix.label }}
-          path: desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          name: ${{ matrix.label }}
+          path: release-assets/*
           if-no-files-found: error
           retention-days: 14
+
+  publish:
+    name: GitHub Release
+    needs: build
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publicar release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(python -c "import json; print(json.load(open('desktop/smartsuite.config.json', encoding='utf-8'))['version'])")"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v${VERSION}"
+          fi
+          if [[ "$TAG" != "v${VERSION}" ]]; then
+            echo "El tag ${TAG} no coincide con la versión ${VERSION} de smartsuite.config.json"
+            exit 1
+          fi
+          test -f "release-assets/SmartGastos-${VERSION}-windows-x64.msi"
+          test -f "release-assets/SmartGastos-${VERSION}-windows-x64-setup.exe"
+          test -f "release-assets/SmartGastos-${VERSION}-macos-apple-silicon.dmg"
+          test -f "release-assets/SmartGastos-${VERSION}-macos-intel.dmg"
+          NOTES="$(cat <<EOF
+          Instaladores de SmartGastos ${VERSION}.
+
+          - Windows: \`SmartGastos-${VERSION}-windows-x64-setup.exe\` o \`.msi\`
+          - Mac con chip Apple (M1/M2/M3/M4): \`SmartGastos-${VERSION}-macos-apple-silicon.dmg\`
+          - Mac Intel: \`SmartGastos-${VERSION}-macos-intel.dmg\`
+
+          En Mac, si el sistema avisa que el desarrollador no está identificado, abre el DMG con clic derecho y elige Abrir.
+          EOF
+          )"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "SmartGastos ${VERSION}" --notes "$NOTES" --target "${GITHUB_SHA}"
+          fi
+          gh release view "$TAG" --json url,assets --jq '{url, assets: [.assets[].name]}'

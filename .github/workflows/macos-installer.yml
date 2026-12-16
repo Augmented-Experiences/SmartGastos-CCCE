@@ -1,12 +1,18 @@
 name: Instalador macOS
 
+# El release completo (Windows + Mac) lo publica desktop-build.yml.
+# Este workflow queda para reconstruir solo los DMG cuando haga falta.
 on:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   dmg:
     name: DMG (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +41,7 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
+          python -m venv venv
           if [ -z "${APPLE_CERTIFICATE}" ]; then
             unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
             echo "Sin certificado de Developer ID: el DMG queda sin firmar."
