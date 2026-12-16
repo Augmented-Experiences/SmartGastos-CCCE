@@ -32,10 +32,10 @@ jobs:
           - os: windows-latest
             label: windows-x64
             kind: windows
-          - os: macos-15
+          - os: macos-26
             label: macos-apple-silicon
             kind: macos
-          - os: macos-15-intel
+          - os: macos-26-intel
             label: macos-intel
             kind: macos
     steps:
@@ -113,7 +113,7 @@ jobs:
   publish:
     name: GitHub Release
     needs: build
-    if: github.event_name == 'push' || inputs.publish
+    if: always() && (github.event_name == 'push' || inputs.publish) && needs.build.result != 'cancelled'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -140,10 +140,24 @@ jobs:
             echo "El tag ${TAG} no coincide con la versión ${VERSION} de smartsuite.config.json"
             exit 1
           fi
+          shopt -s nullglob
+          FILES=(release-assets/*)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "No hay instaladores para publicar."
+            exit 1
+          fi
           test -f "release-assets/SmartGastos-${VERSION}-windows-x64.msi"
           test -f "release-assets/SmartGastos-${VERSION}-windows-x64-setup.exe"
-          test -f "release-assets/SmartGastos-${VERSION}-macos-apple-silicon.dmg"
-          test -f "release-assets/SmartGastos-${VERSION}-macos-intel.dmg"
+          MISSING=0
+          for REQUIRED in \
+            "SmartGastos-${VERSION}-macos-apple-silicon.dmg" \
+            "SmartGastos-${VERSION}-macos-intel.dmg"
+          do
+            if [ ! -f "release-assets/${REQUIRED}" ]; then
+              echo "Falta ${REQUIRED}"
+              MISSING=1
+            fi
+          done
           NOTES="$(cat <<EOF
           Instaladores de SmartGastos ${VERSION}.
 
@@ -160,3 +174,7 @@ jobs:
             gh release create "$TAG" release-assets/* --title "SmartGastos ${VERSION}" --notes "$NOTES" --target "${GITHUB_SHA}"
           fi
           gh release view "$TAG" --json url,assets --jq '{url, assets: [.assets[].name]}'
+          if [ "$MISSING" -ne 0 ]; then
+            echo "El release quedó publicado con los instaladores disponibles. Vuelve a lanzar el workflow cuando haya runner de Mac."
+            exit 1
+          fi
